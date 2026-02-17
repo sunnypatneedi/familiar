@@ -7,6 +7,7 @@ const { isScreenRecordingPermissionGranted } = require('../screen-capture/permis
 const { createSessionStore, recoverIncompleteSessions } = require('./session-store');
 const { createStillsQueue } = require('./stills-queue');
 const { computeDHash, isSimilarFrame, DEFAULT_DEDUP_THRESHOLD } = require('../screen-capture/frame-hash');
+const { getWindowMetadata } = require('../screen-capture/window-metadata');
 
 const CAPTURE_CONFIG = Object.freeze({
   format: 'webp',
@@ -106,6 +107,10 @@ function createRecorder(options = {}) {
   const dedupThreshold = Number.isFinite(options.deduplicationThreshold)
     ? options.deduplicationThreshold
     : DEFAULT_DEDUP_THRESHOLD;
+  // Allow test injection of a no-op metadata provider
+  const windowMetadataProvider = typeof options._windowMetadataProvider === 'function'
+    ? options._windowMetadataProvider
+    : getWindowMetadata;
 
   let captureWindow = null;
   let windowReadyPromise = null;
@@ -651,6 +656,13 @@ function createRecorder(options = {}) {
           return;
         }
 
+        // Fetch window metadata before the renderer write so it's available
+        // to attach to the queued capture.
+        // windowMetadataProvider is injectable for tests (defaults to getWindowMetadata).
+        const windowMetadata = await windowMetadataProvider().catch(
+          () => ({ appBundleId: null, appName: null, windowTitle: null, url: null })
+        );
+
         const window = await ensureWindowReady();
         window.webContents.send('screen-stills:capture', {
           requestId,
@@ -667,6 +679,7 @@ function createRecorder(options = {}) {
         // Update last-saved hash ONLY after a confirmed write
         lastSavedHash = activeSourceDetails.thumbnailHash;
         sourceDetails = activeSourceDetails || sourceDetails;
+        activeSourceDetails._windowMetadata = windowMetadata;
       } else {
         createFakeCaptureFile(filePath);
       }
@@ -681,7 +694,8 @@ function createRecorder(options = {}) {
             queueStore.enqueueCapture({
               imagePath: filePath,
               sessionId: sessionStore.sessionId,
-              capturedAt: nextCapture.capturedAt
+              capturedAt: nextCapture.capturedAt,
+              windowMetadata: sourceDetails?._windowMetadata || null
             });
           } catch (error) {
             logger.error('Failed to enqueue still capture', { error, filePath });
