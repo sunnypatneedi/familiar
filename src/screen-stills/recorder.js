@@ -111,6 +111,10 @@ function createRecorder(options = {}) {
   const windowMetadataProvider = typeof options._windowMetadataProvider === 'function'
     ? options._windowMetadataProvider
     : getWindowMetadata;
+  // excludedBundleIds: Set for O(1) lookup
+  let excludedBundleIds = new Set(
+    Array.isArray(options.excludedBundleIds) ? options.excludedBundleIds : []
+  );
 
   let captureWindow = null;
   let windowReadyPromise = null;
@@ -656,12 +660,19 @@ function createRecorder(options = {}) {
           return;
         }
 
-        // Fetch window metadata before the renderer write so it's available
-        // to attach to the queued capture.
+        // Fetch window metadata BEFORE writing the file so we can apply
+        // app exclusion without wasting disk I/O on a file we'll delete.
         // windowMetadataProvider is injectable for tests (defaults to getWindowMetadata).
         const windowMetadata = await windowMetadataProvider().catch(
           () => ({ appBundleId: null, appName: null, windowTitle: null, url: null })
         );
+
+        // App exclusion: skip writing the file entirely if the frontmost
+        // app is in the user's blocked-apps list.
+        if (windowMetadata?.appBundleId && excludedBundleIds.has(windowMetadata.appBundleId)) {
+          logger.log('Skipping excluded app capture', { bundleId: windowMetadata.appBundleId });
+          return;
+        }
 
         const window = await ensureWindowReady();
         window.webContents.send('screen-stills:capture', {
@@ -889,10 +900,15 @@ function createRecorder(options = {}) {
     return recoverIncompleteSessions(contextFolderPath, logger);
   }
 
+  function updateExcludedApps(bundleIds) {
+    excludedBundleIds = new Set(Array.isArray(bundleIds) ? bundleIds : []);
+  }
+
   return {
     start,
     stop,
-    recover
+    recover,
+    updateExcludedApps
   };
 }
 
