@@ -6,6 +6,7 @@ const path = require('node:path');
 const { isScreenRecordingPermissionGranted } = require('../screen-capture/permissions');
 const { createSessionStore, recoverIncompleteSessions } = require('./session-store');
 const { createStillsQueue } = require('./stills-queue');
+const { computeDHash, isSimilarFrame, DEFAULT_DEDUP_THRESHOLD } = require('../screen-capture/frame-hash');
 
 const CAPTURE_CONFIG = Object.freeze({
   format: 'webp',
@@ -101,6 +102,10 @@ function resolveIntervalMs(options, logger) {
 function createRecorder(options = {}) {
   const logger = options.logger || console;
   const intervalMs = resolveIntervalMs(options, logger);
+  const dedupEnabled = options.deduplicationEnabled !== false; // default on
+  const dedupThreshold = Number.isFinite(options.deduplicationThreshold)
+    ? options.deduplicationThreshold
+    : DEFAULT_DEDUP_THRESHOLD;
 
   let captureWindow = null;
   let windowReadyPromise = null;
@@ -113,6 +118,7 @@ function createRecorder(options = {}) {
   let stopInProgress = null;
   let sourceDetails = null;
   let queueStore = null;
+  let lastSavedHash = null; // dHash of the most recently saved frame
 
   function isCaptureAlreadyInProgressError(error) {
     const message = error?.message || '';
@@ -533,13 +539,17 @@ function createRecorder(options = {}) {
       throw new Error('No thumbnail available for capture source.');
     }
 
+    // Compute perceptual hash while NativeImage is still in scope (before serialisation)
+    const thumbnailHash = source?.thumbnail ? computeDHash(source.thumbnail) : null;
+
     return {
       sourceId: source.id,
       captureWidth,
       captureHeight,
       sourceDisplay: getDisplaySnapshot(sourceDisplay),
       thumbnailDataUrl: sourceThumbnail.thumbnailDataUrl,
-      thumbnailPng: sourceThumbnail.thumbnailPng
+      thumbnailPng: sourceThumbnail.thumbnailPng,
+      thumbnailHash
     };
   }
 
@@ -633,6 +643,14 @@ function createRecorder(options = {}) {
       if (!IS_E2E_FAKE_CAPTURE) {
         const requestId = randomUUID();
         const activeSourceDetails = await ensureCaptureSource('capture-tick');
+
+        // Skip duplicate frames: if the new frame is visually identical to the
+        // last saved frame, discard it rather than writing to disk and enqueueing.
+        if (dedupEnabled && isSimilarFrame(lastSavedHash, activeSourceDetails.thumbnailHash, dedupThreshold)) {
+          logger.log('Skipping duplicate still: frame unchanged');
+          return;
+        }
+
         const window = await ensureWindowReady();
         window.webContents.send('screen-stills:capture', {
           requestId,
@@ -645,6 +663,9 @@ function createRecorder(options = {}) {
           format: CAPTURE_CONFIG.format
         });
         await waitForStatus(requestId, STOP_TIMEOUT_MS, ['captured']);
+
+        // Update last-saved hash ONLY after a confirmed write
+        lastSavedHash = activeSourceDetails.thumbnailHash;
         sourceDetails = activeSourceDetails || sourceDetails;
       } else {
         createFakeCaptureFile(filePath);
@@ -806,6 +827,7 @@ function createRecorder(options = {}) {
 
       sessionStore = null;
       sourceDetails = null;
+      lastSavedHash = null; // reset dedup state for next session
       return { ok: true };
     })();
 
